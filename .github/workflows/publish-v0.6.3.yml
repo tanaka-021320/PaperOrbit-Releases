@@ -2,7 +2,7 @@ name: Publish Paper Orbit 0.6.3
 on:
   push:
     branches: ['stage/v0.6.3']
-    paths: ['release-assets.json']
+    paths: ['release-assets.json', '.github/workflows/publish-v0.6.3.yml']
 permissions:
   contents: write
 concurrency:
@@ -38,24 +38,35 @@ jobs:
             if ((Get-FileHash $item.FullName).Hash -ne $expected.$name.sha256 -or $item.Length -ne $expected.$name.size) { throw "Release verification failed for $name" }
             Copy-Item $item.FullName $name
           }
-      - name: Publish the stable release after asset verification
-        shell: bash
+      - name: Upload to the prepared draft, verify, and publish
+        shell: pwsh
         run: |
-          set -euo pipefail
-          tag=v0.6.3
-          latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
-          [ "$(printf '%s\n' "$latest" "$tag" | sort -V | tail -1)" = "$tag" ]
-          if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" --target main --draft --title "Paper Orbit 0.6.3" --notes "論文のまとめに原図、LaTeX数式、文脈に沿った英単語・英語表現を表示します。Windowsはアプリの設定から更新できます。"
-          fi
-          id=$(gh api "repos/$GH_REPO/releases?per_page=100" | jq -er --arg tag "$tag" '.[] | select(.tag_name==$tag) | .id')
-          for file in PaperOrbit.exe PaperOrbitHost-v0.6.3.zip; do
-            if ! gh api "repos/$GH_REPO/releases/$id/assets" | jq -e --arg name "$file" 'any(.[]; .name==$name)' >/dev/null; then
-              [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" = true ]
-              gh release upload "$tag" "$file"
-            fi
-            hash=$(sha256sum "$file" | cut -d' ' -f1)
-            gh api "repos/$GH_REPO/releases/$id/assets" | jq -e --arg name "$file" --arg hash "sha256:$hash" 'any(.[]; .name==$name and .digest==$hash and .state=="uploaded")'
-          done
-          gh release edit "$tag" --draft=false --latest
-          gh api "repos/$GH_REPO/releases/latest" | jq -e '.tag_name=="v0.6.3" and (.assets|any(.name=="PaperOrbit.exe"))'
+          $ErrorActionPreference = 'Stop'
+          $tag = 'v0.6.3'
+          $repo = 'tanaka-021320/PaperOrbit-Releases'
+          $id = 461465410
+          if ($env:GH_REPO -cne $repo) { throw 'Unexpected release repository' }
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; 'User-Agent' = 'PaperOrbit-release'; Accept = 'application/vnd.github+json' }
+          $api = "https://api.github.com/repos/$repo/releases"
+          $draft = Invoke-RestMethod "$api/$id" -Headers $headers
+          if ($draft.tag_name -cne $tag -or $draft.prerelease) { throw 'Unexpected release metadata' }
+          $latest = Invoke-RestMethod "$api/latest" -Headers $headers
+          if ([version]$latest.tag_name.TrimStart('v') -gt [version]'0.6.3') { throw 'A newer release is already available' }
+          foreach ($name in 'PaperOrbit.exe','PaperOrbitHost-v0.6.3.zip') {
+              $assets = @(Invoke-RestMethod "$api/$id/assets" -Headers $headers)
+              $asset = $assets | ForEach-Object { $_ } | Where-Object name -ceq $name
+              if (!$asset) {
+                  if (!$draft.draft) { throw 'Missing asset on already published release' }
+                  $url = "https://uploads.github.com/repos/$repo/releases/$id/assets?name=$name"
+                  $asset = Invoke-RestMethod $url -Headers $headers -Method Post -ContentType 'application/octet-stream' -InFile (Resolve-Path $name).Path
+              }
+              $digest = 'sha256:' + (Get-FileHash $name).Hash.ToLowerInvariant()
+              if ($asset.state -ne 'uploaded' -or $asset.digest -ne $digest -or $asset.size -ne (Get-Item $name).Length) { throw "Digest or size mismatch: $name" }
+              Write-Host "Verified $name $digest"
+          }
+          if ($draft.draft) {
+              Invoke-RestMethod "$api/$id" -Headers $headers -Method Patch -ContentType 'application/json' -Body '{"draft":false,"make_latest":"true"}' | Out-Null
+          }
+          $live = Invoke-RestMethod "$api/latest" -Headers @{ 'User-Agent' = 'PaperOrbit-update-check' }
+          if ($live.tag_name -cne $tag -or $live.draft -or $live.prerelease -or !($live.assets | Where-Object name -ceq 'PaperOrbit.exe')) { throw 'Latest stable feed verification failed' }
+          Write-Host $live.html_url
