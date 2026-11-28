@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   publish:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     timeout-minutes: 25
     env:
       GH_TOKEN: ${{ github.token }}
@@ -19,25 +19,25 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Assemble verified release binaries from GitHub storage
-        shell: python
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.404'
+      - name: Assemble the two tested distribution files
+        shell: pwsh
         run: |
-          import base64, hashlib, json, os, pathlib, re, subprocess
-          manifest = json.loads(pathlib.Path("release-assets.json").read_text())
-          assert set(manifest) == {"PaperOrbit.exe", "PaperOrbitHost-v0.6.3.zip"}
-          for name, asset in manifest.items():
-              digest = hashlib.sha256()
-              with open(name, "xb") as out:
-                  for oid in asset["blobs"]:
-                      assert re.fullmatch(r"[0-9a-f]{40}", oid)
-                      url = f"repos/{os.environ['GH_REPO']}/git/blobs/{oid}"
-                      response = json.loads(subprocess.check_output(["gh", "api", url]))
-                      block = base64.b64decode(response["content"])
-                      assert hashlib.sha1(f"blob {len(block)}\0".encode() + block).hexdigest() == oid
-                      digest.update(block)
-                      out.write(block)
-              assert pathlib.Path(name).stat().st_size == asset["size"]
-              assert digest.hexdigest() == asset["sha256"]
+          $ErrorActionPreference = 'Stop'
+          gh release download v0.6.1 --repo "$env:GH_REPO" --pattern PaperOrbit.exe --dir prior
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build assemble/Assemble.csproj -c Release -p:NuGetAudit=false
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet --fx-version 10.0.15 assemble/bin/Release/net10.0/Assemble.dll prior/PaperOrbit.exe release-parts.zip runtime-packages artifacts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $expected = Get-Content -Raw release-assets.json | ConvertFrom-Json
+          foreach ($name in 'PaperOrbit.exe','PaperOrbitHost-v0.6.3.zip') {
+            $item = Get-Item "artifacts/$name"
+            if ((Get-FileHash $item.FullName).Hash -ne $expected.$name.sha256 -or $item.Length -ne $expected.$name.size) { throw "Release verification failed for $name" }
+            Copy-Item $item.FullName $name
+          }
       - name: Publish the stable release after asset verification
         shell: bash
         run: |
