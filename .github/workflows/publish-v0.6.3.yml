@@ -1,0 +1,61 @@
+name: Publish Paper Orbit 0.6.3
+on:
+  push:
+    branches: ['stage/v0.6.3']
+    paths: ['release-assets.json']
+permissions:
+  contents: write
+concurrency:
+  group: publish-paperorbit-v0.6.3
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Assemble verified release binaries from GitHub storage
+        shell: python
+        run: |
+          import base64, hashlib, json, os, pathlib, re, subprocess
+          manifest = json.loads(pathlib.Path("release-assets.json").read_text())
+          assert set(manifest) == {"PaperOrbit.exe", "PaperOrbitHost-v0.6.3.zip"}
+          for name, asset in manifest.items():
+              digest = hashlib.sha256()
+              with open(name, "xb") as out:
+                  for oid in asset["blobs"]:
+                      assert re.fullmatch(r"[0-9a-f]{40}", oid)
+                      url = f"repos/{os.environ['GH_REPO']}/git/blobs/{oid}"
+                      response = json.loads(subprocess.check_output(["gh", "api", url]))
+                      block = base64.b64decode(response["content"])
+                      assert hashlib.sha1(f"blob {len(block)}\0".encode() + block).hexdigest() == oid
+                      digest.update(block)
+                      out.write(block)
+              assert pathlib.Path(name).stat().st_size == asset["size"]
+              assert digest.hexdigest() == asset["sha256"]
+      - name: Publish the stable release after asset verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=v0.6.3
+          latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+          [ "$(printf '%s\n' "$latest" "$tag" | sort -V | tail -1)" = "$tag" ]
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --target main --draft --title "Paper Orbit 0.6.3" --notes "論文のまとめに原図、LaTeX数式、文脈に沿った英単語・英語表現を表示します。Windowsはアプリの設定から更新できます。"
+          fi
+          id=$(gh api "repos/$GH_REPO/releases?per_page=100" | jq -er --arg tag "$tag" '.[] | select(.tag_name==$tag) | .id')
+          for file in PaperOrbit.exe PaperOrbitHost-v0.6.3.zip; do
+            if ! gh api "repos/$GH_REPO/releases/$id/assets" | jq -e --arg name "$file" 'any(.[]; .name==$name)' >/dev/null; then
+              [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" = true ]
+              gh release upload "$tag" "$file"
+            fi
+            hash=$(sha256sum "$file" | cut -d' ' -f1)
+            gh api "repos/$GH_REPO/releases/$id/assets" | jq -e --arg name "$file" --arg hash "sha256:$hash" 'any(.[]; .name==$name and .digest==$hash and .state=="uploaded")'
+          done
+          gh release edit "$tag" --draft=false --latest
+          gh api "repos/$GH_REPO/releases/latest" | jq -e '.tag_name=="v0.6.3" and (.assets|any(.name=="PaperOrbit.exe"))'
