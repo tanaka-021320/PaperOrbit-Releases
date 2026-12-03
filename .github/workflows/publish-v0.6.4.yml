@@ -1,0 +1,96 @@
+name: Publish Paper Orbit 0.6.4
+on:
+  push:
+    branches: ['stage/v0.6.4']
+    paths: ['release-assets.json', '.github/workflows/publish-v0.6.4.yml']
+permissions:
+  contents: write
+concurrency:
+  group: publish-paperorbit-v0.6.4
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Rebuild and verify the tested binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GH_REPO -cne 'tanaka-021320/PaperOrbit-Releases') { throw 'Unexpected repository' }
+          gh release download v0.6.3 --repo $env:GH_REPO --pattern 'PaperOrbit.exe' --pattern 'PaperOrbitHost-v0.6.3.zip' --dir prior
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python assemble.py prior update.zip artifacts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $expected = Get-Content release-assets.json -Raw | ConvertFrom-Json
+          foreach ($entry in $expected.PSObject.Properties) {
+            $file = Get-Item (Join-Path artifacts $entry.Name)
+            if ($file.Length -ne $entry.Value.size -or (Get-FileHash $file.FullName).Hash -ne $entry.Value.sha256) { throw 'Asset mismatch' }
+          }
+          foreach ($name in 'PaperOrbit.exe','PaperOrbit.Host.exe') {
+            $v = (Get-Item "artifacts/$name").VersionInfo
+            if ("$($v.FileMajorPart).$($v.FileMinorPart).$($v.FileBuildPart)" -ne '0.6.4') { throw 'Unexpected binary version' }
+          }
+      - name: Check host serves the summary and an original figure
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $client = Start-Process 'artifacts/PaperOrbit.exe' -WindowStyle Hidden -ArgumentList '--self-test --data client-test' -Wait -PassThru
+          if ($client.ExitCode -ne 0) { throw 'Desktop checks failed' }
+          & ./artifacts/PaperOrbit.Host.exe --self-test --data host-test
+          if ($LASTEXITCODE -ne 0) { throw 'Host checks failed' }
+          $root = New-Item -Type Directory fixture/pdf -Force
+          $pdf = Get-Item client-test/handoff-test/paper/original.pdf
+          $digest = (Get-FileHash $pdf.FullName).Hash.ToLowerInvariant()
+          Copy-Item $pdf.FullName (Join-Path $root "$digest.pdf")
+          @{library=@{papers=@(@{key='qa';pdfHash=$digest;report='![Fig. 2](paper-figure:fig-2)'})}} | ConvertTo-Json -Depth 6 | Set-Content fixture/snapshot.json
+          $hostProcess = Start-Process 'artifacts/PaperOrbit.Host.exe' -WindowStyle Hidden -ArgumentList '--data fixture --port 18436' -PassThru
+          try {
+            $base = 'http://127.0.0.1:18436'
+            for ($i=0;$i -lt 30;$i++) { try { if ((Invoke-RestMethod "$base/health").service -eq 'PaperOrbit') { break } } catch {}; Start-Sleep -Milliseconds 500 }
+            foreach ($path in '/','/report.js','/katex.min.js','/api/library') { if ((Invoke-WebRequest ($base+$path)).StatusCode -ne 200) { throw "Missing $path" } }
+            Invoke-WebRequest "$base/figure/qa/fig-2" -OutFile figure.png
+            if ([Convert]::ToHexString([IO.File]::ReadAllBytes((Resolve-Path figure.png).Path)[0..7]) -ne '89504E470D0A1A0A') { throw 'Invalid figure response' }
+          } finally { if (!$hostProcess.HasExited) { $hostProcess.Kill() } }
+      - name: Publish verified assets to the in-app feed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = 'v0.6.4'
+          $repo = 'tanaka-021320/PaperOrbit-Releases'
+          $api = "https://api.github.com/repos/$repo/releases"
+          $headers = @{Authorization="Bearer $env:GH_TOKEN";Accept='application/vnd.github+json';'User-Agent'='PaperOrbit-release'}
+          function CheckLatest {
+            $latest = Invoke-RestMethod "$api/latest" -Headers $headers
+            if ([version]$latest.tag_name.TrimStart('v') -gt [version]'0.6.4') { throw 'A newer release is available' }
+          }
+          CheckLatest
+          $release = @(Invoke-RestMethod ($api+'?per_page=100') -Headers $headers) | ForEach-Object { $_ } | Where-Object tag_name -ceq $tag | Select-Object -First 1
+          if (!$release) {
+            $payload = @{tag_name=$tag;name='Paper Orbit v0.6.4';draft=$true;body='主要な図を件数上限なしで依頼でき、保存済みのまとめの図番号から原図を表示します。複数行や表内のLaTeX数式に対応しました。Windows版は設定の「更新を確認」、iPhone向けにはshumpのホスト更新ZIPを使用してください。'}
+            $release = Invoke-RestMethod $api -Headers $headers -Method Post -ContentType 'application/json; charset=utf-8' -Body ($payload | ConvertTo-Json)
+          }
+          if ($release.prerelease) { throw 'Unexpected prerelease' }
+          $expected = Get-Content release-assets.json -Raw | ConvertFrom-Json
+          foreach ($entry in $expected.PSObject.Properties) {
+            $name = $entry.Name
+            $asset = $release.assets | Where-Object name -ceq $name
+            if (!$asset) {
+              if (!$release.draft) { throw 'Public release is missing assets' }
+              $upload = "https://uploads.github.com/repos/$repo/releases/$($release.id)/assets?name=$name"
+              $asset = Invoke-RestMethod $upload -Headers $headers -Method Post -ContentType 'application/octet-stream' -InFile (Resolve-Path "artifacts/$name").Path
+            }
+            if ($asset.state -ne 'uploaded' -or $asset.digest -ne ('sha256:'+$entry.Value.sha256) -or $asset.size -ne $entry.Value.size) { throw "Release mismatch for $name" }
+          }
+          if ($release.draft) {
+            CheckLatest
+            Invoke-RestMethod "$api/$($release.id)" -Headers $headers -Method Patch -ContentType 'application/json' -Body '{"draft":false,"make_latest":"true"}' | Out-Null
+          }
+          $live = Invoke-RestMethod "$api/latest" -Headers @{'User-Agent'='PaperOrbit-update-check'}
+          if ($live.tag_name -cne $tag -or $live.draft -or $live.prerelease) { throw 'Latest release verification failed' }
