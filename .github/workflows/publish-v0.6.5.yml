@@ -1,0 +1,71 @@
+name: Publish Paper Orbit 0.6.5
+on:
+  push:
+    branches: ['stage/v0.6.5']
+    paths: ['update.json', 'payload.bin', 'assemble.py', '.github/workflows/publish-v0.6.5.yml']
+permissions:
+  contents: write
+concurrency:
+  group: publish-paperorbit-v0.6.5
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Reconstruct and test the desktop release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GH_REPO -cne 'tanaka-021320/PaperOrbit-Releases') { throw 'Unexpected repository' }
+          gh release download v0.6.4 --dir prior --pattern PaperOrbit.exe --pattern PaperOrbitHost-v0.6.4.zip
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python assemble.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((Get-Item artifacts/PaperOrbit.exe).VersionInfo.FileVersion -cne '0.6.5.0') { throw 'Incorrect desktop version' }
+          $test = Start-Process artifacts/PaperOrbit.exe -WindowStyle Hidden -Wait -PassThru -ArgumentList '--self-test --data client-test'
+          if ($test.ExitCode -ne 0 -or !(Test-Path client-test/test-results.txt)) { throw 'Desktop self-test failed' }
+          if ((Get-FileHash prior/PaperOrbitHost-v0.6.4.zip).Hash -ne '8a0c1de148ae2a149f99b14b69bff8adf5752596a973a85ad879fa78d095130a') { throw 'Unexpected host archive' }
+          Copy-Item prior/PaperOrbitHost-v0.6.4.zip artifacts/
+      - name: Publish and verify the in-app update
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $api = "https://api.github.com/repos/$env:GH_REPO/releases"
+          $headers = @{ Authorization="Bearer $env:GH_TOKEN"; Accept='application/vnd.github+json'; 'User-Agent'='PaperOrbit-release' }
+          function CheckLatest {
+            $current = (Invoke-RestMethod "$api/latest" -Headers $headers).tag_name
+            if ($current -notin 'v0.6.4','v0.6.5') { throw "Unexpected latest release $current" }
+          }
+          CheckLatest
+          $tag = 'v0.6.5'
+          $releases = Invoke-RestMethod ($api+'?per_page=100') -Headers $headers
+          $r = $releases | Where-Object tag_name -ceq $tag | Select-Object -First 1
+          if (!$r) {
+            $body = @{tag_name=$tag;target_commitish=$env:GITHUB_SHA;name='Paper Orbit v0.6.5';draft=$true;body='論文候補の手動更新で前回表示していない論文を優先します。設定したテーマの中から、新しさとキーワードの一致度を加味して抽選します。Windows版は「設定 → 更新を確認」から更新できます。iPhone用ホストは引き続き v0.6.4 です。'}
+            $r = Invoke-RestMethod $api -Headers $headers -Method Post -ContentType 'application/json; charset=utf-8' -Body ($body | ConvertTo-Json)
+          }
+          if ($r.prerelease) { throw 'Unexpected prerelease' }
+          foreach ($file in Get-ChildItem artifacts -File) {
+            $a = $r.assets | Where-Object name -ceq $file.Name
+            if (!$a) {
+              if (!$r.draft) { throw 'Refusing to modify an already public release' }
+              $uri = "https://uploads.github.com/repos/$env:GH_REPO/releases/$($r.id)/assets?name=$($file.Name)"
+              $a = Invoke-RestMethod $uri -Headers $headers -Method Post -ContentType 'application/octet-stream' -InFile $file.FullName
+            }
+            if ($a.state -ne 'uploaded' -or $a.size -ne $file.Length -or $a.digest -ne ('sha256:'+(Get-FileHash $file.FullName).Hash)) { throw "Asset mismatch: $($file.Name)" }
+          }
+          if ($r.draft) {
+            CheckLatest
+            Invoke-RestMethod "$api/$($r.id)" -Method Patch -Headers $headers -ContentType 'application/json' -Body '{"draft":false,"make_latest":"true"}' | Out-Null
+          }
+          $live = Invoke-RestMethod "$api/latest" -Headers @{'User-Agent'='PaperOrbit-update-check'}
+          $meta = Get-Content update.json -Raw | ConvertFrom-Json
+          $client = $live.assets | Where-Object name -ceq 'PaperOrbit.exe'
+          if ($live.tag_name -cne $tag -or $live.draft -or $live.prerelease -or $client.digest -ne ('sha256:'+$meta.result) -or $client.size -ne $meta.size) { throw 'Public in-app feed verification failed' }
